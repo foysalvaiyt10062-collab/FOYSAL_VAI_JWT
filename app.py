@@ -1,157 +1,302 @@
-from flask import Flask, request, jsonify
-import time, json, requests, urllib3
+import base64
+import json
+import re
+import time
+from typing import Any, Dict, List, Optional, Tuple
+
+import httpx
 from Crypto.Cipher import AES
+from Crypto.Util.Padding import pad, unpad
+from flask import Flask, jsonify, request
+from flask_cors import CORS
 
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-# Vercel-এর জন্য এন্ট্রি পয়েন্ট
-app = Flask(__name__)
+class SessionCrypto:
+    def __init__(self, key_b64: str, iv_b64: str):
+        self._key = base64.b64decode(key_b64)
+        self._iv = base64.b64decode(iv_b64)
 
-MAIN_KEY = b'Yg&tc%DEuh6%Zc^8'
-MAIN_IV = b'6oyZDr22E3ychjM%'
+    def encrypt_block(self, raw: bytes) -> bytes:
+        engine = AES.new(self._key, AES.MODE_CBC, self._iv)
+        return engine.encrypt(pad(raw, AES.block_size))
 
-def vr(n):
-    d = []
-    while True:
-        b = n & 0x7F; n >>= 7
-        if n: b |= 0x80
-        d.append(b)
-        if not n: break
-    return bytes(d)
-
-def pb(F):
-    p = bytearray()
-    for f, v in F.items():
-        if isinstance(v, bool): p.extend(vr((f << 3) | 0)); p.extend(vr(1 if v else 0))
-        elif isinstance(v, int): p.extend(vr((f << 3) | 0)); p.extend(vr(v))
-        elif isinstance(v, str): d = v.encode(); p.extend(vr((f << 3) | 2)); p.extend(vr(len(d))); p.extend(d)
-        elif isinstance(v, (bytes, bytearray)): d = bytes(v); p.extend(vr((f << 3) | 2)); p.extend(vr(len(d))); p.extend(d)
-    return bytes(p)
-
-def parse(data):
-    f = {}; pos = 0; n = len(data)
-    while pos < n:
-        try: k, pos = rv(data, pos)
-        except: break
-        fn = k >> 3; wt = k & 7
+    def decrypt_block(self, enc: bytes) -> Optional[bytes]:
+        if len(enc) < 16 or len(enc) % 16 != 0:
+            return None
         try:
-            if wt == 0: v, pos = rv(data, pos)
-            elif wt == 2: ln, pos = rv(data, pos); v = data[pos:pos + ln]; pos += ln
-            elif wt == 5: v = data[pos:pos + 4]; pos += 4
-            elif wt == 1: v = data[pos:pos + 8]; pos += 8
-            else: break
-        except: break
-        f.setdefault(fn, []).append(v)
-    return f
+            engine = AES.new(self._key, AES.MODE_CBC, self._iv)
+            return unpad(engine.decrypt(enc), AES.block_size)
+        except Exception:
+            return None
 
-def rv(data, pos):
-    r = 0; s = 0
-    while pos < len(data):
-        b = data[pos]; pos += 1; r |= (b & 0x7F) << s
-        if not (b & 0x80): break
-        s += 7
-    return r, pos
 
-def enc(k, i, p):
-    pl = 16 - (len(p) % 16)
-    return AES.new(k, AES.MODE_CBC, i).encrypt(p + bytes([pl] * pl))
+class BinaryFrame:
+    @staticmethod
+    def write_varint(num: int) -> bytes:
+        out = bytearray()
+        while True:
+            part = num & 0x7F
+            num >>= 7
+            if num:
+                part |= 0x80
+            out.append(part)
+            if not num:
+                break
+        return bytes(out)
 
-def strip_prefix(b):
-    if len(b) <= 64: return b
-    try:
-        if 8 in parse(b): return b
-    except: pass
-    try:
-        if 8 in parse(b[64:]): return b[64:]
-    except: pass
-    return b[64:]
+    @classmethod
+    def write_str_field(cls, field_id: int, value: str) -> bytes:
+        encoded = value.encode("utf-8")
+        header = (field_id << 3) | 2
+        return cls.write_varint(header) + cls.write_varint(len(encoded)) + encoded
 
-def oauth(uid, pwd):
-    url = "https://100067.connect.garena.com/api/v2/oauth/guest/token:grant"
-    H = {"User-Agent": "GarenaMSDK/4.0.19P4(G011A ;Android 9;en;US;)", "Content-Type": "application/json; charset=utf-8"}
-    try:
-        R = requests.post(url, headers=H, json={"client_id": 100067, "client_secret": "2ee44819e9b4598845141067b281621874d0d5d7af9d8f7e00c1e54715b7d1e3", "client_type": 2, "device_id": "", "password": pwd, "response_type": "token", "uid": int(uid)}, verify=False, timeout=20)
-    except: return None
-    if R.status_code not in (200, 201): return None
-    J = R.json()
-    if J.get("code") != 0: return None
-    d = J.get("data", {})
-    return {"access_token": d.get("access_token"), "open_id": d.get("open_id")}
+    @staticmethod
+    def read_varint(data: bytes, cursor: int) -> Tuple[Optional[int], int]:
+        result = 0
+        shift = 0
+        while cursor < len(data):
+            byte = data[cursor]
+            cursor += 1
+            result |= (byte & 0x7F) << shift
+            if not (byte & 0x80):
+                return result, cursor
+            shift += 7
+            if shift > 64:
+                return None, cursor
+        return None, cursor
 
-def build_login_payload(at, oi):
-    P = {}
-    P[3] = time.strftime("%Y-%m-%d %H:%M:%S"); P[4]="free fire"; P[5]=1; P[7]="1.132.9"
-    P[8]="Android OS 14 / API-34 (UP1A.231005.007/V816.0.15.0.UNQMIXM)"
-    P[9]="Handheld"; P[10]="Grameenphone"; P[11]="CarrierDataNetwork"
-    P[12]=1666; P[13]=750; P[14]="352"; P[15]="ARM64 FP ASIMD AES | 2400 | 8"
-    P[16]=5563; P[17]="Mali-G57 MC2"; P[18]="OpenGL ES 3.2 v1.r32p1-01eac0.0a0b917d9265b4c01be9925306306139"
-    P[19]="Google|9cc73f7a-91f6-40f6-87ec-5b67e597eb8c"; P[20]="59.152.5.188"; P[21]="en"; P[22]=oi; P[23]="8"; P[24]="Handheld"
-    P[25]="Xiaomi 2312DRAABI"; P[26]="BD"; P[29]=at; P[30]=1; P[41]="Grameenphone"; P[42]="Cellular"
-    P[57]="7428b253defc164018c604a1ebbfebdf"; P[60]=109685; P[61]=58294; P[62]=797; P[63]=18000; P[64]=58818; P[65]=109685
-    P[66]=58818; P[67]=109685; P[73]=2; P[74]="/data/app/~~cqQgpdMykLQEM3odipXatw==/com.dts.freefireth-G6e5yOt1dtuXG5Ambhj18g==/lib/arm64"
-    P[76]=1; P[77]="b8e0cd5e295eee42f5860d3c86e483dd|/data/app/~~cqQgpdMykLQEM3odipXatw==/com.dts.freefireth-G6e5yOt1dtuXG5Ambhj18g==/base.apk"
-    P[78]=3; P[79]=2; P[81]="64"; P[83]="2019121229"; P[85]=3; P[86]="OpenGLES2"; P[87]=4095; P[88]=8
-    P[89]=b"FwQVTgUPX1UaUllDDwcWCRBpWAUOUgsvA1snWlBaO1kFYg=="; P[90]="Dhaka"; P[91]="C"; P[92]=8043; P[93]="android"
-    P[94]="KqsHT4XbSZhqerDNUhjbS3DxG/4+I62zQU2tZFJN91kBUICAlZ5yujshLKvjlk/KiShfKfis8EeB1PMhFHIodWPncZC4fCHYF3TcTwNj95aWY/S3"
-    P[95]=111207; P[96]='{"cur_rate":[60,90,120],"support_etc2":false}'; P[97]=1; P[98]=1; P[99]="4"; P[100]="4"; P[102]="GQ]        e"; P[103]=1
-    P[104]=45174; P[105]=1; P[106]="https://dl-bs.ggpolarbear.com/live/ABHotUpdates/|https://core-bs.ggpolarbear.com/live/ABHotUpdates/|a4332cb1c1a84e51dd77441e4856ed5a"; P[107]="1.9393e7b8e53e8aeb"
-    return enc(MAIN_KEY, MAIN_IV, pb(P))
+    @classmethod
+    def read_fields(cls, data: bytes) -> Dict[int, Any]:
+        items: Dict[int, Any] = {}
+        cursor = 0
+        size = len(data)
+        while cursor < size:
+            tag, cursor = cls.read_varint(data, cursor)
+            if tag is None:
+                break
+            wtype = tag & 0x07
+            fid = tag >> 3
+            if fid == 0 or fid > 250:
+                break
+            if wtype == 0:
+                val, cursor = cls.read_varint(data, cursor)
+                if val is None:
+                    break
+                items[fid] = val
+            elif wtype == 2:
+                length, cursor = cls.read_varint(data, cursor)
+                if length is None or length < 0 or cursor + length > size:
+                    break
+                items[fid] = data[cursor : cursor + length]
+                cursor += length
+            elif wtype == 1:
+                cursor += 8
+            elif wtype == 5:
+                cursor += 4
+            else:
+                break
+        return items
 
-def major_login(payload):
-    url = "https://loginbp.ppmainecoonghj.com/MajorLogin"
-    H = {"User-Agent": "UnityPlayer/2018.4.12f1 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)", "Accept": "*/*", "Accept-Encoding": "deflate, gzip", "X-GA-SV": str(int(time.time())), "Authorization": "Bearer ", "X-GA": "v1 1", "ReleaseVersion": "OB55", "Content-Type": "application/x-www-form-urlencoded", "X-Unity-Version": "2018.4.12f1"}
-    try:
-        R = requests.post(url, headers=H, data=payload, verify=False, timeout=20)
-    except: return None
-    if R.status_code not in (200, 201) or not R.content: return None
-    return R.content
 
-def getv(f, n):
-    v = f.get(n)
-    if v is None: return None
-    if isinstance(v, list): v = v[0]
-    return v
+class foysalTokenService:
+    AGENT = "UnityPlayer/2018.4.12f1 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)"
+    APP_ID = "100067"
+    APP_SECRET = "2ee44819e9b4598845141067b281621874d0d5d7af9d8f7e00c1e54715b7d1e3"
+    JWT_REGEX = re.compile(rb"eyJ[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+")
 
-def extract(ml):
-    body = strip_prefix(ml); f = parse(body)
-    jwt_b = getv(f, 8)
-    if not jwt_b: return None
-    return jwt_b.decode() if isinstance(jwt_b, bytes) else jwt_b
+    GRANT_SERVERS = (
+        "https://ffmconnect.live.gop.garenanow.com/oauth/guest/token/grant",
+        "https://ffmconnect.ppmainecoonghj.com/oauth/guest/token/grant",
+    )
 
-# ================= FLASK ROUTES =================
+    LOGIN_SERVERS = {
+        "BD": "https://loginbp.ppmainecoonghj.com",
+        "IND": "https://loginbp.ggmainpugachev.com",
+    }
+
+    BUILD_PROFILES = (
+        ("1.132.12", "OB56", "1789534056"),
+        ("1.132.12", "OB56", "dynamic"),
+        ("1.132.1", "OB55", "1789534056"),
+    )
+
+    def __init__(self):
+        self.crypto = SessionCrypto("WWcmdGMlREV1aDYlWmNeOA==", "Nm95WkRyMjJFM3ljaGpNJQ==")
+        self.client = httpx.Client(
+            limits=httpx.Limits(max_keepalive_connections=25, max_connections=60),
+            timeout=httpx.Timeout(15.0, connect=5.0),
+            verify=False,
+        )
+
+    def _fetch_grant_credentials(self, uid: str, password: str) -> List[Tuple[str, str, str]]:
+        body = (
+            f"uid={uid}&password={password}"
+            f"&response_type=token&client_type=2"
+            f"&client_secret={self.APP_SECRET}"
+            f"&client_id={self.APP_ID}"
+        )
+        headers = {
+            "User-Agent": self.AGENT,
+            "Connection": "Keep-Alive",
+            "Accept-Encoding": "gzip",
+            "Content-Type": "application/x-www-form-urlencoded",
+        }
+        grants: List[Tuple[str, str, str]] = []
+        last_err = None
+        for url in self.GRANT_SERVERS:
+            try:
+                resp = self.client.post(url, data=body, headers=headers)
+                data = resp.json()
+                tok = data.get("access_token")
+                oid = data.get("open_id")
+                if tok and oid:
+                    grants.append((str(tok), str(oid), url))
+            except Exception as err:
+                last_err = err
+        if not grants:
+            if last_err:
+                raise RuntimeError(f"OAuth grant error: {last_err}")
+            raise ValueError("Invalid UID or Password")
+        return grants
+
+    @staticmethod
+    def _decode_jwt_account(token: str) -> str:
+        try:
+            parts = token.split(".")
+            if len(parts) < 2:
+                return ""
+            padded = parts[1] + "=" * (-len(parts[1]) % 4)
+            claims = json.loads(base64.urlsafe_b64decode(padded).decode("utf-8", errors="ignore"))
+            return str(claims.get("account_id", ""))
+        except Exception:
+            return ""
+
+    def _decode_login_packet(self, raw: bytes) -> Tuple[str, str]:
+        candidates = [raw]
+        unsealed = self.crypto.decrypt_block(raw)
+        if unsealed:
+            candidates.insert(0, unsealed)
+
+        for chunk in candidates:
+            for offset in (0, 64, 48, 32, 80, 16, 8):
+                if offset >= len(chunk):
+                    continue
+                parsed = BinaryFrame.read_fields(chunk[offset:])
+                tok_bytes = parsed.get(8)
+                uid_val = parsed.get(1)
+                if isinstance(tok_bytes, bytes) and tok_bytes.startswith(b"eyJ"):
+                    jwt_str = tok_bytes.decode("utf-8", errors="ignore")
+                    uid_str = str(uid_val) if isinstance(uid_val, int) else self._decode_jwt_account(jwt_str)
+                    return uid_str, jwt_str
+
+            found = self.JWT_REGEX.search(chunk)
+            if found:
+                jwt_str = found.group(0).decode("utf-8", errors="ignore")
+                return self._decode_jwt_account(jwt_str), jwt_str
+
+        raise RuntimeError(f"Unrecognized login payload ({len(raw)}B)")
+
+    def create_token(self, uid: str, password: str, region: str = "BD") -> Dict[str, Any]:
+        started = time.perf_counter()
+        reg = region.upper() if region and region.upper() in self.LOGIN_SERVERS else "BD"
+        target_host = self.LOGIN_SERVERS[reg]
+
+        grants = self._fetch_grant_credentials(uid, password)
+        last_status = 500
+        last_detail = ""
+
+        for access_token, open_id, _ in grants:
+            proto_raw = (
+                BinaryFrame.write_str_field(22, open_id)
+                + BinaryFrame.write_str_field(23, "4")
+                + BinaryFrame.write_str_field(29, access_token)
+                + BinaryFrame.write_str_field(99, "4")
+            )
+            encrypted_payload = self.crypto.encrypt_block(proto_raw)
+
+            for app_ver, ob_ver, sv_mode in self.BUILD_PROFILES:
+                ga_sv = str(int(time.time())) if sv_mode == "dynamic" else sv_mode
+                headers = {
+                    "User-Agent": self.AGENT,
+                    "Accept": "*/*",
+                    "Accept-Encoding": "deflate, gzip",
+                    "X-Ga-Sv": ga_sv,
+                    "Authorization": "Bearer",
+                    "X-Ga": "v1 1",
+                    "Releaseversion": ob_ver,
+                    "Content-Type": "application/x-www-form-urlencoded",
+                    "X-Unity-Version": "2018.4.12f1",
+                    "PlAy_VeR": app_ver,
+                    "Ob_VeR": ob_ver,
+                }
+                resp = self.client.post(f"{target_host}/MajorLogin", data=encrypted_payload, headers=headers)
+                last_status = resp.status_code
+                if resp.status_code == 200 and resp.content:
+                    try:
+                        real_uid, jwt_token = self._decode_login_packet(resp.content)
+                        elapsed = round(time.perf_counter() - started, 2)
+                        return {
+                            "status": "success",
+                            "developer": "foysal",
+                            "region": reg,
+                            "version": f"{app_ver} ({ob_ver})",
+                            "real_uid": real_uid,
+                            "open_id": open_id,
+                            "access_token": access_token,
+                            "token": jwt_token,
+                            "time": f"{elapsed}s",
+                        }
+                    except Exception as parse_err:
+                        last_detail = str(parse_err)
+                else:
+                    last_detail = resp.text[:120] if resp.text else resp.content[:60].hex()
+
+        raise RuntimeError(f"Login failed (HTTP {last_status}): {last_detail}")
+
+
+app = Flask(__name__)
+CORS(app)
+service = foysalTokenService()
+
+
 @app.route("/", methods=["GET"])
-def home():
-    return jsonify({"api": "JWT Generator API", "status": "running"})
+def root_status():
+    return jsonify({
+        "service": "foysal Token API",
+        "status": "online",
+        "endpoint": "/token?uid=UID&password=PASS&region=BD",
+    }), 200
 
-@app.route("/jwt", methods=["GET"])
-def get_jwt():
-    uid = request.args.get("uid")
-    pwd = request.args.get("pwd")
 
-    if not uid or not pwd:
-        return jsonify({"error": "uid এবং pwd প্যারামিটার দুটোই দিতে হবে"}), 400
+@app.route("/token", methods=["GET", "POST"])
+def token_endpoint():
+    if request.method == "POST" and request.is_json:
+        payload = request.get_json(silent=True) or {}
+        uid = str(payload.get("uid", "")).strip()
+        password = str(payload.get("password", "")).strip()
+        region = str(payload.get("region", "BD")).strip()
+    else:
+        uid = (request.args.get("uid") or "").strip()
+        password = (request.args.get("password") or "").strip()
+        region = (request.args.get("region") or "BD").strip()
+
+    if not uid or not password:
+        return jsonify({
+            "status": "error",
+            "developer": "Foysal",
+            "message": "Both uid and password are required",
+        }), 400
 
     try:
-        acc = oauth(uid, pwd)
-        if not acc:
-            return jsonify({"error": "OAuth Failed. UID বা পাসওয়ার্ড ভুল।"}), 500
-            
-        ml = major_login(build_login_payload(acc["access_token"], acc["open_id"]))
-        if not ml:
-            return jsonify({"error": "MajorLogin Failed. গেম সার্ভার রেসপন্স করছে না।"}), 500
-            
-        jwt = extract(ml)
-        if not jwt:
-            return jsonify({"error": "JWT Extract Failed."}), 500
-
+        data = service.create_token(uid, password, region)
+        return jsonify(data), 200
+    except Exception as err:
         return jsonify({
-            "status": "success",
-            "uid": uid,
-            "jwt": jwt
-        })
+            "status": "error",
+            "developer": "foysal",
+            "message": str(err),
+        }), 500
 
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=3000)
+    app.run(host="0.0.0.0", port=5002, debug=False)
